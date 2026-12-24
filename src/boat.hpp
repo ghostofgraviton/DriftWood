@@ -15,6 +15,7 @@ struct BoatTuning
     float reverseThrust = 120.0f;
     float forwardDrag = 1.35f;
     float lateralDrag = 2.65f;
+    float shallowsForwardDragMult = 2.15f;
     float turnTorque = 14.0f;
     float angularDrag = 6.0f;
 
@@ -30,6 +31,10 @@ struct BoatTuning
     float boostRechargeDelay = 0.50f;
     float boostMinStartCharge = 0.15f;
     float boostEmptyFlashDuration = 1.25f;
+
+    float maxHullHp = 100.0f;
+    float invulnDuration = 0.65f;
+    float damageFlashDuration = 0.30f;
 
     void Reset()
     {
@@ -57,6 +62,7 @@ struct LatchedInput
     bool boostPressed = false;
     bool resetPressed = false;
     bool resetTuningPressed = false;
+    bool nextSeedPressed = false;
 
     // Discrete debug tuning steps (accumulated until a fixed step consumes them)
     int fwdDragStep = 0;
@@ -74,6 +80,7 @@ struct LatchedInput
         boostPressed |= IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_LEFT_SHIFT);
         resetPressed |= IsKeyPressed(KEY_R);
         resetTuningPressed |= IsKeyPressed(KEY_ZERO);
+        nextSeedPressed |= IsKeyPressed(KEY_N);
 
         if (IsKeyPressed(KEY_ONE))
             fwdDragStep -= 1;
@@ -94,6 +101,7 @@ struct LatchedInput
         boostPressed = false;
         resetPressed = false;
         resetTuningPressed = false;
+        nextSeedPressed = false;
         fwdDragStep = 0;
         latDragStep = 0;
         turnTorqueStep = 0;
@@ -114,11 +122,46 @@ struct BoatState
 
     float boostEmptyFlashTimer = 0.0f; // Counts down when boost empties
     float effectClock = 0.0f;          // Drives dial flash pulse timing
+
+    float hullHp = 100.0f;
+    float invulnTimer = 0.0f;
+    float impactFlashTimer = 0.0f;
+    bool inShallows = false;
 };
 
-inline void StepBoat(BoatState &s, const LatchedInput &in, const BoatTuning &t, float dt)
+inline void UpdateBoatSpeedAndSlip(BoatState &s, const BoatTuning &t)
+{
+    s.speed = std::hypot(s.vel.x, s.vel.y);
+    if (s.speed < t.minSlipSpeed)
+    {
+        s.slipAngle = 0.0f;
+        return;
+    }
+
+    const float nc = std::cos(s.angle);
+    const float nsn = std::sin(s.angle);
+    const float newFwd = s.vel.x * nc + s.vel.y * nsn;
+    const float newLat = s.vel.x * (-nsn) + s.vel.y * nc;
+    s.slipAngle = std::atan2(newLat, std::max(std::abs(newFwd), 1e-4f));
+}
+
+inline void StepBoat(
+    BoatState &s,
+    const LatchedInput &in,
+    const BoatTuning &t,
+    float dt,
+    float forwardDragMult = 1.0f)
 {
     s.effectClock += dt;
+
+    if (s.invulnTimer > 0.0f)
+    {
+        s.invulnTimer = std::max(0.0f, s.invulnTimer - dt);
+    }
+    if (s.impactFlashTimer > 0.0f)
+    {
+        s.impactFlashTimer = std::max(0.0f, s.impactFlashTimer - dt);
+    }
 
     // 1. Rechargeable Boost state machine
     if (in.boostPressed && !s.boosting && s.boostCharge >= t.boostMinStartCharge)
@@ -185,8 +228,8 @@ inline void StepBoat(BoatState &s, const LatchedInput &in, const BoatTuning &t, 
         vFwd -= t.reverseThrust * dt;
     }
 
-    // 4. Exponential drag in boat-local space
-    vFwd *= std::exp(-t.forwardDrag * dt);
+    // 4. Exponential drag in boat-local space (shallows multiply forward drag)
+    vFwd *= std::exp(-(t.forwardDrag * forwardDragMult) * dt);
     vLat *= std::exp(-t.lateralDrag * dt);
 
     // 5. Speed cap (slight max-speed bump on boost; smooth bleed when boost ends)
@@ -205,29 +248,18 @@ inline void StepBoat(BoatState &s, const LatchedInput &in, const BoatTuning &t, 
     s.vel.y = forward.y * vFwd + right.y * vLat;
     s.pos.x += s.vel.x * dt;
     s.pos.y += s.vel.y * dt;
-    s.speed = std::hypot(s.vel.x, s.vel.y);
 
     // 7. Rudder/jet torque (temporary turn-torque reduction while boosting)
+    const float speedForTurn = std::hypot(s.vel.x, s.vel.y);
     const float steer = (in.steerRight ? 1.0f : 0.0f) - (in.steerLeft ? 1.0f : 0.0f);
-    const float flowAuthority = std::clamp(s.speed / 55.0f, 0.40f, 1.0f);
+    const float flowAuthority = std::clamp(speedForTurn / 55.0f, 0.40f, 1.0f);
     const float effTurnTorque = t.turnTorque * (s.boosting ? t.boostTurnTorqueMult : 1.0f);
     s.angularVel += steer * effTurnTorque * flowAuthority * dt;
     s.angularVel *= std::exp(-t.angularDrag * dt);
     s.angle = WrapAngle(s.angle + s.angularVel * dt);
 
-    // 8. Slip angle relative to new heading (clamped to 0 below threshold)
-    if (s.speed < t.minSlipSpeed)
-    {
-        s.slipAngle = 0.0f;
-    }
-    else
-    {
-        const float nc = std::cos(s.angle);
-        const float nsn = std::sin(s.angle);
-        const float newFwd = s.vel.x * nc + s.vel.y * nsn;
-        const float newLat = s.vel.x * (-nsn) + s.vel.y * nc;
-        s.slipAngle = std::atan2(newLat, std::max(std::abs(newFwd), 1e-4f));
-    }
+    // 8. Speed & slip angle relative to new heading (clamped to 0 below threshold)
+    UpdateBoatSpeedAndSlip(s, t);
 }
 
 inline BoatState InterpolateBoat(const BoatState &prev, const BoatState &curr, float alpha)
@@ -242,6 +274,9 @@ inline BoatState InterpolateBoat(const BoatState &prev, const BoatState &curr, f
     out.boostCharge = prev.boostCharge + (curr.boostCharge - prev.boostCharge) * alpha;
     out.boostEmptyFlashTimer = prev.boostEmptyFlashTimer + (curr.boostEmptyFlashTimer - prev.boostEmptyFlashTimer) * alpha;
     out.effectClock = prev.effectClock + (curr.effectClock - prev.effectClock) * alpha;
+    out.hullHp = prev.hullHp + (curr.hullHp - prev.hullHp) * alpha;
+    out.invulnTimer = prev.invulnTimer + (curr.invulnTimer - prev.invulnTimer) * alpha;
+    out.impactFlashTimer = prev.impactFlashTimer + (curr.impactFlashTimer - prev.impactFlashTimer) * alpha;
     out.angle = WrapAngle(prev.angle + WrapAngle(curr.angle - prev.angle) * alpha);
     return out;
 }

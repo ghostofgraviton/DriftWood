@@ -1,9 +1,13 @@
-#include "raylib.h"
+#include "archipelago.hpp"
+#include "archipelago_render.hpp"
 #include "boat.hpp"
 #include "camera.hpp"
+#include "collision.hpp"
+#include "raylib.h"
 #include "wake.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace
 {
@@ -19,8 +23,7 @@ namespace
     constexpr double kFixedDt = 1.0 / 60.0;
     constexpr double kMaxFrameDt = 0.25;
 
-    constexpr int kMinorGrid = 32;
-    constexpr int kMajorGrid = 128;
+    constexpr uint64_t kInitialSeed = 1;
 
     float ComputeSpeedDialRedFlash(const BoatState &b, const BoatTuning &t)
     {
@@ -46,62 +49,84 @@ namespace
         return pulse * env;
     }
 
-    void DrawStaticWorldGrid(Vector2 camTarget)
+    BoatState MakeSpawnState(const Archipelago &map, const BoatTuning &tuning)
     {
-        const int halfW = kBufferWidth / 2;
-        const int halfH = kBufferHeight / 2;
+        BoatState s;
+        const Vec2f start = map.StartPos();
+        s.pos = {start.x, start.y};
+        s.hullHp = tuning.maxHullHp;
 
-        const int startX = static_cast<int>(std::floor((camTarget.x - halfW) / kMinorGrid)) * kMinorGrid;
-        const int endX = startX + kBufferWidth + kMinorGrid * 2;
-        const int startY = static_cast<int>(std::floor((camTarget.y - halfH) / kMinorGrid)) * kMinorGrid;
-        const int endY = startY + kBufferHeight + kMinorGrid * 2;
-
-        const Color minorCol = {34, 68, 92, 255};
-        const Color majorCol = {68, 118, 146, 255};
-        const Color crossCol = {115, 165, 192, 255};
-        const Color originCol = {225, 232, 240, 255};
-
-        for (int x = startX; x <= endX; x += kMinorGrid)
+        if (map.spine.size() >= 2)
         {
-            const bool isMajor = (x % kMajorGrid) == 0;
-            DrawLine(x, startY, x, endY, isMajor ? majorCol : minorCol);
+            const Vec2f next = map.spine[1];
+            s.angle = std::atan2(next.y - start.y, next.x - start.x);
         }
-        for (int y = startY; y <= endY; y += kMinorGrid)
+        s.inShallows = IsBoatInShallows(s, map);
+        return s;
+    }
+
+    void DrawGateLine(Vec2f center, Vec2f tangent, float halfLen, Color buoyCol, Color lineCol)
+    {
+        const float len = std::hypot(tangent.x, tangent.y);
+        const Vec2f t = (len > 1e-4f) ? Vec2f{tangent.x / len, tangent.y / len} : Vec2f{0.0f, -1.0f};
+        const Vec2f n = {-t.y, t.x};
+
+        const Vector2 a = {
+            std::round(center.x - n.x * halfLen),
+            std::round(center.y - n.y * halfLen)};
+        const Vector2 b = {
+            std::round(center.x + n.x * halfLen),
+            std::round(center.y + n.y * halfLen)};
+
+        constexpr int kDashes = 9;
+        for (int i = 0; i < kDashes; i += 2)
         {
-            const bool isMajor = (y % kMajorGrid) == 0;
-            DrawLine(startX, y, endX, y, isMajor ? majorCol : minorCol);
+            const float f0 = static_cast<float>(i) / static_cast<float>(kDashes);
+            const float f1 = static_cast<float>(i + 1) / static_cast<float>(kDashes);
+            const Vector2 p0 = {a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0};
+            const Vector2 p1 = {a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1};
+            DrawLineV(p0, p1, lineCol);
         }
 
-        for (int x = startX; x <= endX; x += kMinorGrid)
+        DrawRectangle(static_cast<int>(a.x) - 2, static_cast<int>(a.y) - 2, 4, 4, buoyCol);
+        DrawRectangle(static_cast<int>(b.x) - 2, static_cast<int>(b.y) - 2, 4, 4, buoyCol);
+    }
+
+    void DrawMarkersAndSpine(const Archipelago &map, bool showSpine)
+    {
+        if (map.spine.size() >= 2)
         {
-            if ((x % kMajorGrid) != 0)
-                continue;
-            for (int y = startY; y <= endY; y += kMinorGrid)
+            const float gateHalf = map.cfg.halfWidth * map.cfg.coreRatio;
+            const Vec2f s0 = map.spine[0];
+            const Vec2f s1 = map.spine[1];
+            DrawGateLine(s0, {s1.x - s0.x, s1.y - s0.y}, gateHalf, Color{235, 245, 250, 255}, Color{235, 245, 250, 115});
+
+            const std::size_t last = map.spine.size() - 1;
+            const Vec2f f0 = map.spine[last - 1];
+            const Vec2f f1 = map.spine[last];
+            DrawGateLine(f1, {f1.x - f0.x, f1.y - f0.y}, gateHalf, Color{255, 210, 90, 255}, Color{255, 210, 90, 160});
+        }
+
+        if (showSpine && map.spine.size() >= 2)
+        {
+            for (std::size_t i = 0; i + 1 < map.spine.size(); ++i)
             {
-                if ((y % kMajorGrid) != 0)
-                    continue;
-                DrawLine(x - 3, y, x + 3, y, crossCol);
-                DrawLine(x, y - 3, x, y + 3, crossCol);
+                const Vector2 p0 = {map.spine[i].x, map.spine[i].y};
+                const Vector2 p1 = {map.spine[i + 1].x, map.spine[i + 1].y};
+                DrawLineV(p0, p1, Color{255, 255, 255, 110});
+                DrawRectangle(static_cast<int>(std::round(p0.x)) - 1, static_cast<int>(std::round(p0.y)) - 1, 2, 2, YELLOW);
             }
+            const Vec2f end = map.spine.back();
+            DrawRectangle(static_cast<int>(std::round(end.x)) - 1, static_cast<int>(std::round(end.y)) - 1, 2, 2, YELLOW);
         }
-
-        DrawRectangleLines(-6, -6, 12, 12, originCol);
-        DrawLine(-10, 0, 10, 0, originCol);
-        DrawLine(0, -10, 0, 10, originCol);
     }
 
     void DrawBoat(const BoatState &b, const BoatTuning &tuning, bool showVectors)
     {
-        const float c = std::cos(b.angle);
-        const float sn = std::sin(b.angle);
-        const Vector2 fwd = {c, sn};
-        const Vector2 right = {-sn, c};
-
         auto localToWorld = [&](float fx, float rx) -> Vector2
         {
-            return {
-                std::round(b.pos.x + fwd.x * fx + right.x * rx),
-                std::round(b.pos.y + fwd.y * fx + right.y * rx)};
+            const Vector2 wp = BoatLocalToWorld(b, fx, rx);
+            return {std::round(wp.x), std::round(wp.y)};
         };
 
         // Very pale orange velocity direction vector
@@ -123,9 +148,26 @@ namespace
         const Vector2 sternLeft = localToWorld(-7.0f, -4.0f);
         const Vector2 sternRight = localToWorld(-7.0f, 4.0f);
 
-        const Color hullColor = b.boosting ? Color{245, 220, 145, 255} : Color{196, 146, 92, 255};
+        Color hullColor = b.boosting ? Color{245, 220, 145, 255} : Color{196, 146, 92, 255};
+        Color deckColor = Color{238, 206, 160, 255};
         const Color trimColor = Color{72, 48, 28, 255};
-        const Color deckColor = Color{238, 206, 160, 255};
+
+        // Brief impact flash + subtle invulnerability blink
+        if (b.impactFlashTimer > 0.0f)
+        {
+            const float f = std::clamp(b.impactFlashTimer / tuning.damageFlashDuration, 0.0f, 1.0f);
+            hullColor = Color{255, static_cast<unsigned char>(90 + 140 * (1.0f - f)), static_cast<unsigned char>(85 + 120 * (1.0f - f)), 255};
+            deckColor = WHITE;
+        }
+        else if (b.invulnTimer > 0.0f)
+        {
+            const int blink = static_cast<int>(b.effectClock * 16.0f) % 2;
+            if (blink == 0)
+            {
+                hullColor.a = 175;
+                deckColor.a = 175;
+            }
+        }
 
         DrawTriangle(bow, bowLeft, bowRight, hullColor);
         DrawTriangle(bowLeft, sternLeft, sternRight, hullColor);
@@ -257,7 +299,11 @@ namespace
         DrawText(readout, static_cast<int>(cx) - valW / 2, static_cast<int>(cy + 25.0f), 14, WHITE);
     }
 
-    void DrawDebugHud(const BoatState &b, const BoatTuning &t, std::size_t activeParticles)
+    void DrawDebugHud(
+        const BoatState &b,
+        const BoatTuning &t,
+        const Archipelago &map,
+        std::size_t activeParticles)
     {
         // Two centered analog meters: Speed & Boost (bottom-center above controls bar)
         const float centerX = static_cast<float>(kWindowWidth) * 0.5f;
@@ -304,15 +350,42 @@ namespace
             Color{70, 180, 255, 255},
             blueFlash);
 
-        // Compact tuning + slip panel (top-left)
-        DrawRectangle(12, 12, 232, 86, Fade(BLACK, 0.70f));
-        DrawRectangleLines(12, 12, 232, 86, Fade(WHITE, 0.30f));
-        DrawText(TextFormat("SLIP: %+5.1f deg   WAKE: %zu", b.slipAngle * RAD2DEG, activeParticles), 20, 20, 12, LIGHTGRAY);
-        DrawText(TextFormat("[1/2] Fwd Drag : %.2f", t.forwardDrag), 20, 38, 12, WHITE);
-        DrawText(TextFormat("[3/4] Lat Drag : %.2f", t.lateralDrag), 20, 56, 12, WHITE);
-        DrawText(TextFormat("[5/6] Turn Trq : %.2f", t.turnTorque), 20, 74, 12, WHITE);
+        // Compact tuning, slip, hull & seed panel (top-left)
+        DrawRectangle(12, 12, 248, 132, Fade(BLACK, 0.72f));
+        DrawRectangleLines(12, 12, 248, 132, Fade(WHITE, 0.30f));
 
-        DrawText("WASD/Arrows: Drive  Space/Shift: Boost  R: Reset Boat  0: Reset Tuning  Tab: HUD", 12, kWindowHeight - 22, 13, Fade(WHITE, 0.82f));
+        DrawText(
+            TextFormat("SEED: %llu   %s", static_cast<unsigned long long>(map.seed), b.inShallows ? "[SHALLOWS]" : ""),
+            20,
+            20,
+            12,
+            b.inShallows ? Color{120, 235, 225, 255} : LIGHTGRAY);
+
+        const float hpNorm = std::clamp(b.hullHp / std::max(t.maxHullHp, 1.0f), 0.0f, 1.0f);
+        DrawText(TextFormat("HULL: %3.0f/%3.0f", b.hullHp, t.maxHullHp), 20, 38, 12, (hpNorm < 0.30f) ? Color{255, 110, 95, 255} : WHITE);
+        DrawRectangle(128, 39, 120, 10, Fade(WHITE, 0.16f));
+        DrawRectangle(
+            128,
+            39,
+            static_cast<int>(std::round(120.0f * hpNorm)),
+            10,
+            (hpNorm < 0.30f) ? Color{255, 90, 75, 255} : Color{215, 235, 245, 255});
+        DrawRectangleLines(128, 39, 120, 10, Fade(WHITE, 0.45f));
+
+        DrawText(TextFormat("SLIP: %+5.1f deg   WAKE: %zu", b.slipAngle * RAD2DEG, activeParticles), 20, 58, 12, LIGHTGRAY);
+        DrawText(TextFormat("[1/2] Fwd Drag : %.2f", t.forwardDrag), 20, 78, 12, WHITE);
+        DrawText(TextFormat("[3/4] Lat Drag : %.2f", t.lateralDrag), 20, 96, 12, WHITE);
+        DrawText(TextFormat("[5/6] Turn Trq : %.2f", t.turnTorque), 20, 114, 12, WHITE);
+
+        // Dark backing bar for controls text
+        DrawRectangle(0, kWindowHeight - 28, kWindowWidth, 28, Fade(BLACK, 0.74f));
+        DrawLine(0, kWindowHeight - 28, kWindowWidth, kWindowHeight - 28, Fade(WHITE, 0.22f));
+        DrawText(
+            "WASD/Arrows: Drive  Space/Shift: Boost  R: Reset  N: Seed  M: Spine  0: Tune  Tab: HUD",
+            12,
+            kWindowHeight - 20,
+            13,
+            Fade(WHITE, 0.90f));
     }
 } // namespace
 
@@ -333,9 +406,14 @@ int main()
         -static_cast<float>(target.texture.height)};
     const Vector2 origin = {0.0f, 0.0f};
 
+    uint64_t currentSeed = kInitialSeed;
+    Archipelago map;
+    map.Generate(currentSeed);
+    Texture2D mapTex = BakeArchipelagoTexture(map);
+
     BoatTuning tuning;
-    BoatState prevBoat;
-    BoatState currBoat;
+    BoatState currBoat = MakeSpawnState(map, tuning);
+    BoatState prevBoat = currBoat;
     WakeRingBuffer<512> wake;
     LatchedInput input;
 
@@ -344,6 +422,7 @@ int main()
 
     double accumulator = 0.0;
     bool showHud = true;
+    bool showSpine = false;
 
     while (!WindowShouldClose())
     {
@@ -356,6 +435,10 @@ int main()
         if (IsKeyPressed(KEY_TAB))
         {
             showHud = !showHud;
+        }
+        if (IsKeyPressed(KEY_M))
+        {
+            showSpine = !showSpine;
         }
 
         // Latch IsKeyPressed once per frame before the fixed-step loop
@@ -370,9 +453,25 @@ int main()
             }
             tuning.ApplySteps(input.fwdDragStep, input.latDragStep, input.turnTorqueStep);
 
-            if (input.resetPressed)
+            if (input.nextSeedPressed)
             {
-                currBoat = BoatState{};
+                ++currentSeed;
+                if (!map.Generate(currentSeed))
+                {
+                    map.Generate(kInitialSeed);
+                    currentSeed = kInitialSeed;
+                }
+                UnloadTexture(mapTex);
+                mapTex = BakeArchipelagoTexture(map);
+
+                currBoat = MakeSpawnState(map, tuning);
+                prevBoat = currBoat;
+                wake.Clear();
+                pixelCam.Init(kBufferWidth, kBufferHeight, currBoat.pos);
+            }
+            else if (input.resetPressed)
+            {
+                currBoat = MakeSpawnState(map, tuning);
                 prevBoat = currBoat;
                 wake.Clear();
                 pixelCam.Init(kBufferWidth, kBufferHeight, currBoat.pos);
@@ -380,7 +479,12 @@ int main()
             else
             {
                 prevBoat = currBoat;
-                StepBoat(currBoat, input, tuning, static_cast<float>(kFixedDt));
+                currBoat.inShallows = IsBoatInShallows(currBoat, map);
+                const float fwdDragMult = currBoat.inShallows ? tuning.shallowsForwardDragMult : 1.0f;
+
+                StepBoat(currBoat, input, tuning, static_cast<float>(kFixedDt), fwdDragMult);
+                ResolveArchipelagoCollision(currBoat, map, tuning);
+
                 wake.EmitForBoat(currBoat, tuning, static_cast<float>(kFixedDt));
                 wake.Update(static_cast<float>(kFixedDt));
             }
@@ -406,9 +510,10 @@ int main()
 
         // 1. Render world into 482x272 off-screen buffer (whole-pixel snapped camera)
         BeginTextureMode(target);
-        ClearBackground(Color{16, 40, 58, 255});
+        ClearBackground(kJungleColor);
         BeginMode2D(pixelCam.cam);
-        DrawStaticWorldGrid(pixelCam.cam.target);
+        DrawArchipelago(mapTex, map);
+        DrawMarkersAndSpine(map, showSpine);
         wake.Draw();
         DrawBoat(renderBoat, tuning, showHud);
         EndMode2D();
@@ -421,11 +526,12 @@ int main()
         DrawTexturePro(target.texture, sourceRec, destRec, origin, 0.0f, WHITE);
         if (showHud)
         {
-            DrawDebugHud(renderBoat, tuning, wake.ActiveCount());
+            DrawDebugHud(renderBoat, tuning, map, wake.ActiveCount());
         }
         EndDrawing();
     }
 
+    UnloadTexture(mapTex);
     UnloadRenderTexture(target);
     CloseWindow();
     return 0;
