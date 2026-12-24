@@ -37,6 +37,13 @@ add_executable(DriftWood
     src/collision.hpp
     src/pcg32.hpp
     src/wake.hpp
+    src/game_state.hpp
+    src/save_system.hpp
+    src/hud.hpp
+    src/feel.hpp
+    src/themes.hpp
+    src/ui.hpp
+    src/boats.hpp
 )
 
 target_include_directories(DriftWood PRIVATE

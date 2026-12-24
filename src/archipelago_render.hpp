@@ -2,25 +2,26 @@
 
 #include "archipelago.hpp"
 #include "raylib.h"
+#include "themes.hpp"
 #include <cstddef>
 #include <vector>
 
-inline constexpr Color kJungleColor = {44, 112, 62, 255};
-inline constexpr int kDefaultBakeScale = 4; // 256x256 grid -> 1024x1024 texture (2x2 virtual px/texel)
+inline constexpr int kDefaultBakeScale = 8; // 1 world px/texel (2x2 buffer px)
 
 inline Color ElevationToTropicalColor(float h)
 {
+    const theme::Palette &p = theme::Active();
     if (h < ArchipelagoConfig::kDeepMax)
-        return Color{16, 58, 104, 255}; // Deep blue
+        return p.deep;
     if (h < ArchipelagoConfig::kMidMax)
-        return Color{26, 98, 148, 255}; // Mid blue
+        return p.mid;
     if (h < ArchipelagoConfig::kShallowsMax)
-        return Color{54, 178, 172, 255}; // Turquoise shallows
+        return p.shallows;
     if (h < ArchipelagoConfig::kFoamMax)
-        return Color{226, 244, 242, 255}; // Shoreline foam
+        return p.foam;
     if (h < ArchipelagoConfig::kSandMax)
-        return Color{228, 204, 146, 255}; // Sand
-    return kJungleColor;                  // Jungle
+        return p.sand;
+    return p.grass;
 }
 
 inline Texture2D BakeArchipelagoTexture(const Archipelago &map, int bakeScale = kDefaultBakeScale)

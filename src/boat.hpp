@@ -14,9 +14,10 @@ struct BoatTuning
     float forwardThrust = 260.0f;
     float reverseThrust = 120.0f;
     float forwardDrag = 1.35f;
-    float lateralDrag = 2.65f;
+    float lateralDrag = 2.00f;
     float shallowsForwardDragMult = 2.15f;
     float turnTorque = 14.0f;
+    float rudderFlowFloor = 0.40f;
     float angularDrag = 6.0f;
 
     float maxSpeed = 155.0f;
@@ -33,6 +34,7 @@ struct BoatTuning
     float boostEmptyFlashDuration = 1.25f;
 
     float maxHullHp = 100.0f;
+    float impactDamageMult = 1.0f;
     float invulnDuration = 0.65f;
     float damageFlashDuration = 0.30f;
 
@@ -252,7 +254,7 @@ inline void StepBoat(
     // 7. Rudder/jet torque (temporary turn-torque reduction while boosting)
     const float speedForTurn = std::hypot(s.vel.x, s.vel.y);
     const float steer = (in.steerRight ? 1.0f : 0.0f) - (in.steerLeft ? 1.0f : 0.0f);
-    const float flowAuthority = std::clamp(speedForTurn / 55.0f, 0.40f, 1.0f);
+    const float flowAuthority = std::clamp(speedForTurn / 55.0f, t.rudderFlowFloor, 1.0f);
     const float effTurnTorque = t.turnTorque * (s.boosting ? t.boostTurnTorqueMult : 1.0f);
     s.angularVel += steer * effTurnTorque * flowAuthority * dt;
     s.angularVel *= std::exp(-t.angularDrag * dt);

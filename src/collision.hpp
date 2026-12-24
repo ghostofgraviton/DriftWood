@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 
 struct HullCollisionConfig
 {
@@ -157,12 +158,13 @@ inline HullCollisionResult ResolveArchipelagoCollision(
         boat.vel.y += impulse * n.y;
         UpdateBoatSpeedAndSlip(boat, tuning);
 
-        // 4. Hull damage with invulnerability cooldown
+        // 4. Hull damage with invulnerability cooldown & Hull upgrade resistance
         const float impactSpeed = -vn;
         if (boat.invulnTimer <= 0.0f && impactSpeed >= cfg.minDamageSpeed)
         {
             res.tookDamage = true;
-            res.damageAmount = cfg.baseDamage + (impactSpeed - cfg.minDamageSpeed) * cfg.damageScale;
+            const float rawDamage = cfg.baseDamage + (impactSpeed - cfg.minDamageSpeed) * cfg.damageScale;
+            res.damageAmount = rawDamage * tuning.impactDamageMult;
             boat.hullHp = std::max(0.0f, boat.hullHp - res.damageAmount);
             boat.invulnTimer = tuning.invulnDuration;
             boat.impactFlashTimer = tuning.damageFlashDuration;
@@ -170,4 +172,72 @@ inline HullCollisionResult ResolveArchipelagoCollision(
     }
 
     return res;
+}
+
+// Swept segment-plane test against the finish gate perpendicular to the final spine segment.
+inline bool HasCrossedFinishGate(
+    float prevX,
+    float prevY,
+    float currX,
+    float currY,
+    const Archipelago &map)
+{
+    if (map.spine.size() < 2)
+        return false;
+
+    const Vec2f p0 = map.spine[map.spine.size() - 2];
+    const Vec2f p1 = map.spine.back();
+
+    float tx = p1.x - p0.x;
+    float ty = p1.y - p0.y;
+    const float len = std::hypot(tx, ty);
+    if (len < 1e-4f)
+        return false;
+    tx /= len;
+    ty /= len;
+
+    const float dPrev = (prevX - p1.x) * tx + (prevY - p1.y) * ty;
+    const float dCurr = (currX - p1.x) * tx + (currY - p1.y) * ty;
+
+    if (!(dPrev < 0.0f && dCurr >= 0.0f))
+        return false;
+
+    const float denom = dCurr - dPrev;
+    const float t = (denom > 1e-6f) ? (-dPrev / denom) : 1.0f;
+    const float hitX = prevX + (currX - prevX) * t;
+    const float hitY = prevY + (currY - prevY) * t;
+
+    const float nx = -ty;
+    const float ny = tx;
+    const float lateralDist = std::abs((hitX - p1.x) * nx + (hitY - p1.y) * ny);
+
+    const float gateHalfWidth = !map.spineHalfWidths.empty()
+                                    ? map.spineHalfWidths.back() * 1.15f
+                                    : map.cfg.halfWidth * 1.15f;
+    return lateralDist <= gateHalfWidth;
+}
+
+// Collects any outer-apex pickups within radius of the boat; returns {collectedCount, totalValue}.
+inline std::pair<int32_t, int32_t> CollectNearbyPickups(
+    const BoatState &boat,
+    Archipelago &map,
+    float collectRadius = 15.0f)
+{
+    const float r2 = collectRadius * collectRadius;
+    int32_t count = 0;
+    int32_t value = 0;
+    for (DriftPickup &p : map.pickups)
+    {
+        if (p.collected)
+            continue;
+        const float dx = boat.pos.x - p.pos.x;
+        const float dy = boat.pos.y - p.pos.y;
+        if (dx * dx + dy * dy <= r2)
+        {
+            p.collected = true;
+            ++count;
+            value += p.value;
+        }
+    }
+    return {count, value};
 }

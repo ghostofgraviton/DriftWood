@@ -15,11 +15,18 @@ struct Vec2f
     float y = 0.0f;
 };
 
+struct DriftPickup
+{
+    Vec2f pos{};
+    int32_t value = 15;
+    bool collected = false;
+};
+
 struct ArchipelagoConfig
 {
     int gridW = 256;
     int gridH = 256;
-    float cellSize = 8.0f; // World size = 2048 x 2048 px
+    float cellSize = 8.0f; // Base world size = 2048 x 2048 px
 
     float halfWidth = 64.0f;        // Nominal half-width at Start/Finish (world px)
     float minHalfWidth = 44.0f;     // Narrowest strait half-width (coreR = 24.2 px > boat radius)
@@ -45,6 +52,29 @@ struct ArchipelagoConfig
     static constexpr float kShallowsMax = 0.50f; // >= 0.50 is solid land
     static constexpr float kFoamMax = 0.54f;
     static constexpr float kSandMax = 0.66f;
+
+    // v1.0 Stage progression: narrower channels (with hard playability floor),
+    // sharper bends, and longer northward courses.
+    static ArchipelagoConfig ForStage(int32_t stage)
+    {
+        ArchipelagoConfig cfg{};
+        const int32_t s = std::max<int32_t>(1, stage) - 1;
+        const float t = std::clamp(static_cast<float>(s) / 10.0f, 0.0f, 1.0f);
+
+        // Progressively lengthen course (256 -> 384 cells = 2048 -> 3072 world px)
+        cfg.gridH = 256 + std::min(128, s * 16);
+
+        // Progressively narrow channel with hard playability floor (coreR >= 19.8 px > boat radius)
+        cfg.halfWidth = std::max(48.0f, 64.0f - t * 16.0f);
+        cfg.minHalfWidth = std::max(36.0f, 44.0f - t * 8.0f);
+        cfg.maxHalfWidth = std::max(64.0f, 92.0f - t * 28.0f);
+
+        // Increase maximum turn angles
+        cfg.maxTurnRad = std::min(0.88f, 0.62f + t * 0.26f);
+        cfg.maxYawFromNorth = std::min(1.18f, 1.05f + t * 0.13f);
+
+        return cfg;
+    }
 };
 
 struct Archipelago
@@ -55,7 +85,11 @@ struct Archipelago
 
     std::vector<Vec2f> spine;
     std::vector<float> spineHalfWidths; // Parallel to spine
-    std::vector<float> heightmap;       // [gridW * gridH], values in [0, 1]
+    std::vector<float> spineArc;        // Cumulative arc length parallel to spine
+    float totalSpineArc = 1.0f;
+
+    std::vector<float> heightmap;     // [gridW * gridH], values in [0, 1]
+    std::vector<DriftPickup> pickups; // Risky outer-apex Driftwood pickups
 
     float WorldWidth() const { return static_cast<float>(cfg.gridW) * cfg.cellSize; }
     float WorldHeight() const { return static_cast<float>(cfg.gridH) * cfg.cellSize; }
@@ -94,6 +128,31 @@ struct Archipelago
         const float hx0 = h00 + (h10 - h00) * tx;
         const float hx1 = h01 + (h11 - h01) * tx;
         return hx0 + (hx1 - hx0) * ty;
+    }
+
+    // Returns normalized [0..1] progress along the spine via closest segment projection
+    float ComputeSpineProgress(Vec2f p) const
+    {
+        if (spine.size() < 2 || spineArc.size() != spine.size() || totalSpineArc <= 1e-4f)
+            return 0.0f;
+
+        float bestDistSq = std::numeric_limits<float>::max();
+        float bestArc = 0.0f;
+
+        for (std::size_t i = 0; i + 1 < spine.size(); ++i)
+        {
+            const Vec2f a = spine[i];
+            const Vec2f b = spine[i + 1];
+            const float t = ProjectOnSegmentT(p, a, b);
+            const Vec2f q = {a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)};
+            const float d2 = DistSq(p, q);
+            if (d2 < bestDistSq)
+            {
+                bestDistSq = d2;
+                bestArc = spineArc[i] + t * (spineArc[i + 1] - spineArc[i]);
+            }
+        }
+        return std::clamp(bestArc / totalSpineArc, 0.0f, 1.0f);
     }
 
     Vec2f NearestSpineWaypoint(Vec2f p) const
@@ -173,7 +232,7 @@ struct Archipelago
         return t * t * (3.0f - 2.0f * t);
     }
 
-    bool Generate(uint64_t mapSeed, const ArchipelagoConfig &config = {})
+    bool Generate(uint64_t mapSeed, const ArchipelagoConfig &config = {}, int32_t stageForPickups = 1)
     {
         cfg = config;
         seed = mapSeed;
@@ -190,8 +249,10 @@ struct Archipelago
         const float minClearanceSq = minClearance * minClearance;
         constexpr float kNorthAngle = -1.57079632679f; // -PI/2 (-Y)
 
+        const int maxWalkSteps = std::max(64, static_cast<int>(wH / (cfg.stepLen * 0.35f)));
+
         std::vector<Vec2f> ctrl;
-        ctrl.reserve(48);
+        ctrl.reserve(static_cast<std::size_t>(maxWalkSteps));
 
         bool spineOk = false;
         for (int attempt = 1; attempt <= cfg.maxSpineAttempts; ++attempt)
@@ -204,7 +265,7 @@ struct Archipelago
             ctrl.push_back(cur);
 
             bool boundsOk = true;
-            for (int step = 0; step < 64 && cur.y > border + cfg.stepLen * 0.85f; ++step)
+            for (int step = 0; step < maxWalkSteps && cur.y > border + cfg.stepLen * 0.85f; ++step)
             {
                 float delta = rng.RangeFloat(-cfg.maxTurnRad, cfg.maxTurnRad);
 
@@ -278,6 +339,7 @@ struct Archipelago
 
         BuildWidthProfile(rng);
         BuildHeightmap(rng);
+        BuildOuterApexPickups(stageForPickups);
         return true;
     }
 
@@ -338,15 +400,16 @@ private:
     {
         const std::size_t n = spine.size();
         spineHalfWidths.resize(n, cfg.halfWidth);
+        spineArc.assign(n, 0.0f);
+        totalSpineArc = 1.0f;
         if (n < 2)
             return;
 
-        std::vector<float> arc(n, 0.0f);
         for (std::size_t i = 1; i < n; ++i)
         {
-            arc[i] = arc[i - 1] + std::sqrt(DistSq(spine[i - 1], spine[i]));
+            spineArc[i] = spineArc[i - 1] + std::sqrt(DistSq(spine[i - 1], spine[i]));
         }
-        const float totalArc = std::max(arc.back(), 1.0f);
+        totalSpineArc = std::max(spineArc.back(), 1.0f);
 
         FastNoiseLite widthNoise;
         widthNoise.SetSeed(static_cast<int>(rng.NextU32() & 0x7fffffffu));
@@ -358,13 +421,13 @@ private:
         const float ySlice = rng.RangeFloat(-500.0f, 500.0f);
         for (std::size_t i = 0; i < n; ++i)
         {
-            const float n01 = 0.5f * (widthNoise.GetNoise(arc[i], ySlice) + 1.0f);
+            const float n01 = 0.5f * (widthNoise.GetNoise(spineArc[i], ySlice) + 1.0f);
             // Smooth S-curve pushes values toward distinct straits and lagoons
             const float shaped = Smoothstep(0.15f, 0.85f, n01);
             const float variedW = cfg.minHalfWidth + (cfg.maxHalfWidth - cfg.minHalfWidth) * shaped;
 
             // Ease Start and Finish ends back toward nominal halfWidth
-            const float u = arc[i] / totalArc;
+            const float u = spineArc[i] / totalSpineArc;
             const float endBlend = std::min(Smoothstep(0.0f, 0.08f, u), Smoothstep(1.0f, 0.92f, u));
             spineHalfWidths[i] = cfg.halfWidth + (variedW - cfg.halfWidth) * endBlend;
         }
@@ -464,6 +527,71 @@ private:
                 }
 
                 heightmap[row + gx] = h;
+            }
+        }
+    }
+
+    // Places Driftwood pickups on the outside of sharp bends (risky outer-apex lines)
+    void BuildOuterApexPickups(int32_t stage)
+    {
+        pickups.clear();
+        const std::size_t n = spine.size();
+        if (n < 8)
+            return;
+
+        constexpr float kMinArcSpacing = 220.0f;
+        float lastPlacedArc = -kMinArcSpacing;
+        const int32_t pickupVal = 8 + (std::max<int32_t>(1, stage) - 1);
+
+        for (std::size_t i = 3; i + 3 < n; ++i)
+        {
+            const float u = spineArc[i] / totalSpineArc;
+            if (u < 0.10f || u > 0.90f)
+                continue;
+            if (spineArc[i] - lastPlacedArc < kMinArcSpacing)
+                continue;
+
+            const Vec2f pPrev = spine[i - 2];
+            const Vec2f pCurr = spine[i];
+            const Vec2f pNext = spine[i + 2];
+
+            Vec2f v1 = {pCurr.x - pPrev.x, pCurr.y - pPrev.y};
+            Vec2f v2 = {pNext.x - pCurr.x, pNext.y - pCurr.y};
+            const float l1 = std::hypot(v1.x, v1.y);
+            const float l2 = std::hypot(v2.x, v2.y);
+            if (l1 < 1e-3f || l2 < 1e-3f)
+                continue;
+            v1.x /= l1;
+            v1.y /= l1;
+            v2.x /= l2;
+            v2.y /= l2;
+
+            // Signed turn magnitude: positive = turning right, negative = turning left
+            const float cross = v1.x * v2.y - v1.y * v2.x;
+            if (std::abs(cross) < 0.14f)
+                continue;
+
+            // Outer apex is opposite the turn direction
+            const Vec2f tangent = {v1.x + v2.x, v1.y + v2.y};
+            const float tLen = std::hypot(tangent.x, tangent.y);
+            if (tLen < 1e-3f)
+                continue;
+            const Vec2f rightN = {-tangent.y / tLen, tangent.x / tLen};
+            const float outerSign = (cross > 0.0f) ? -1.0f : 1.0f;
+
+            const float hw = HalfWidthAt(i);
+            // Try risky outer-apex offset, stepping inward if it lands on shore
+            for (float frac : {0.72f, 0.58f, 0.44f})
+            {
+                const Vec2f candidate = {
+                    pCurr.x + rightN.x * (outerSign * hw * frac),
+                    pCurr.y + rightN.y * (outerSign * hw * frac)};
+                if (SampleElevation(candidate.x, candidate.y) < ArchipelagoConfig::kShallowsMax - 0.04f)
+                {
+                    pickups.push_back({candidate, pickupVal, false});
+                    lastPlacedArc = spineArc[i];
+                    break;
+                }
             }
         }
     }
